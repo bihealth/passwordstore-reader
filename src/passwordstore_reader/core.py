@@ -41,7 +41,9 @@ class PasswordStore:
     def show(self, entry: str) -> str:
         """Decrypt and return an entry, like ``pass show <entry>``.
 
-        Prompts for the GPG key passphrase on every call.
+        Decryption is first tried without a passphrase, so a passphrase cached by gpg-agent is
+        used without prompting. Only if that fails is the GPG key passphrase prompted for, and
+        gpg-agent then caches it for later calls.
 
         Args:
             entry (str): Name of the entry, relative to the store and without ``.gpg``,
@@ -64,10 +66,13 @@ class PasswordStore:
 
         validate_path(password_store_file, self.password_store_dir)
 
-        passphrase = getpass.getpass("Enter gpg key password: ")
-
         with open(password_store_file, "rb") as fh:
-            decrypted_data = gpg.decrypt_file(fh, passphrase=passphrase)
+            decrypted_data = gpg.decrypt_file(fh)
+
+        if not decrypted_data.ok:
+            passphrase = getpass.getpass("Enter gpg key password: ")
+            with open(password_store_file, "rb") as fh:
+                decrypted_data = gpg.decrypt_file(fh, passphrase=passphrase)
 
         if not decrypted_data.ok:
             raise RuntimeError(
