@@ -204,3 +204,71 @@ class TestPasswordStore:
             store = PasswordStore(password_store_dir="/custom/store/path")
             store.show("test")
             m.assert_called_once_with("/custom/store/path/test.gpg", "rb")
+
+    def test_show_uses_cached_passphrase_without_prompting(self) -> None:
+        """Test that a passphrase cached by gpg-agent is used without prompting."""
+        mock_decrypted = MagicMock()
+        mock_decrypted.ok = True
+        mock_decrypted.data = b"cached_secret"
+
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.return_value = mock_decrypted
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(password_store_dir="/home/user/.password-store")
+            assert store.show("test") == "cached_secret"
+            mock_getpass.assert_not_called()
+            mock_gpg.decrypt_file.assert_called_once()
+            assert mock_gpg.decrypt_file.call_args.kwargs.get("passphrase") is None
+
+    def test_show_prompts_when_passphrase_not_cached(self) -> None:
+        """Test that the passphrase is prompted for once when gpg-agent has none cached."""
+        not_cached = MagicMock()
+        not_cached.ok = False
+        not_cached.status = "decryption failed"
+        decrypted = MagicMock()
+        decrypted.ok = True
+        decrypted.data = b"my_secret_password"
+
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = [not_cached, decrypted]
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(password_store_dir="/home/user/.password-store")
+            assert store.show("test") == "my_secret_password"
+            mock_getpass.assert_called_once()
+            first, second = mock_gpg.decrypt_file.call_args_list
+            assert first.kwargs.get("passphrase") is None
+            assert second.kwargs["passphrase"] == "dummy_pass"
+
+    def test_show_raises_when_decryption_fails_with_and_without_passphrase(self) -> None:
+        """Test that RuntimeError is raised after both decryption attempts fail."""
+        mock_decrypted = MagicMock()
+        mock_decrypted.ok = False
+        mock_decrypted.status = "bad passphrase"
+
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.return_value = mock_decrypted
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(password_store_dir="/home/user/.password-store")
+            with pytest.raises(RuntimeError) as exc_info:
+                store.show("test")
+            assert "bad passphrase" in str(exc_info.value)
+            mock_getpass.assert_called_once()
+            assert mock_gpg.decrypt_file.call_count == 2
