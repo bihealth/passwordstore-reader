@@ -1,3 +1,5 @@
+import logging
+from typing import Any
 from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
@@ -272,3 +274,63 @@ class TestPasswordStore:
             assert "bad passphrase" in str(exc_info.value)
             mock_getpass.assert_called_once()
             assert mock_gpg.decrypt_file.call_count == 2
+
+    def test_show_drops_gnupg_warnings_from_attempt_without_passphrase(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test that the expected failure of the cache probe logs no gnupg warnings."""
+        not_cached = MagicMock()
+        not_cached.ok = False
+        decrypted = MagicMock()
+        decrypted.ok = True
+        decrypted.data = b"my_secret_password"
+
+        def decrypt_file(fh: Any, passphrase: str | None = None) -> MagicMock:
+            if passphrase is None:
+                logging.getLogger("gnupg").warning("potential problem: ERROR: pkdecrypt_failed")
+                return not_cached
+            return decrypted
+
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = decrypt_file
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass"),
+            patch("os.path.isdir", return_value=True),
+            caplog.at_level(logging.WARNING, logger="gnupg"),
+        ):
+            store = PasswordStore(password_store_dir="/home/user/.password-store")
+            assert store.show("test") == "my_secret_password"
+        assert [r for r in caplog.records if r.name == "gnupg"] == []
+
+    def test_show_keeps_gnupg_warnings_from_attempt_with_passphrase(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test that gnupg warnings from the attempt with a passphrase are still logged."""
+        failed = MagicMock()
+        failed.ok = False
+        failed.status = "bad passphrase"
+
+        def decrypt_file(fh: Any, passphrase: str | None = None) -> MagicMock:
+            if passphrase is not None:
+                logging.getLogger("gnupg").warning("potential problem: bad passphrase")
+            return failed
+
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = decrypt_file
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass"),
+            patch("os.path.isdir", return_value=True),
+            caplog.at_level(logging.WARNING, logger="gnupg"),
+        ):
+            store = PasswordStore(password_store_dir="/home/user/.password-store")
+            with pytest.raises(RuntimeError):
+                store.show("test")
+        assert [r.getMessage() for r in caplog.records if r.name == "gnupg"] == [
+            "potential problem: bad passphrase"
+        ]
