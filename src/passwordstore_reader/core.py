@@ -1,9 +1,15 @@
 import getpass
+import logging
 import os
 
 import gnupg
 
 from .validator import validate_path
+
+
+def _below_warning(record: logging.LogRecord) -> bool:
+    """Logging filter that lets only records below WARNING through."""
+    return record.levelno < logging.WARNING
 
 
 class PasswordStore:
@@ -66,8 +72,15 @@ class PasswordStore:
 
         validate_path(password_store_file, self.password_store_dir)
 
-        with open(password_store_file, "rb") as fh:
-            decrypted_data = gpg.decrypt_file(fh)
+        # Without a cached passphrase this attempt fails by design, and python-gnupg would log
+        # that failure as warnings; drop them so they don't look like an error.
+        gnupg_logger = logging.getLogger("gnupg")
+        gnupg_logger.addFilter(_below_warning)
+        try:
+            with open(password_store_file, "rb") as fh:
+                decrypted_data = gpg.decrypt_file(fh)
+        finally:
+            gnupg_logger.removeFilter(_below_warning)
 
         if not decrypted_data.ok:
             passphrase = getpass.getpass("Enter gpg key password: ")
