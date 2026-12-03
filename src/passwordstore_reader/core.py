@@ -1,10 +1,51 @@
 import getpass
 import logging
 import os
+import sys
 
 import gnupg
 
 from .validator import validate_path
+
+# How often the passphrase is prompted for before giving up; gpg itself also allows 3 tries.
+_PASSPHRASE_ATTEMPTS = 3
+
+# gpg status line for a wrong passphrase: source GPG Agent (4), code 11 BAD_PASSPHRASE.
+# python-gnupg does not report it in its status, so gpg's output has to be checked.
+_BAD_PASSPHRASE = "ERROR pkdecrypt_failed 67108875"
+
+# gpg error code for "no secret key": source gpg (2), code 17 NO_SECKEY.
+_GPG_NO_SECKEY = "33554449"
+
+
+def _gpg_output(result: gnupg.Crypt) -> str:
+    """gpg's stderr, including its status lines, for a decryption."""
+    # python-gnupg assigns stderr to every result outside the class, so type checkers miss it.
+    stderr: str = getattr(result, "stderr")
+    return stderr
+
+
+def _is_wrong_passphrase(result: gnupg.Crypt) -> bool:
+    """Whether gpg rejected the passphrase of a failed decryption."""
+    return _BAD_PASSPHRASE in _gpg_output(result)
+
+
+def _has_no_secret_key(result: gnupg.Crypt) -> bool:
+    """Whether the keyring holds the secret key of none of the entry's recipients.
+
+    python-gnupg's "no secret key" status alone does not tell: gpg reports NO_SECKEY for every
+    recipient without a secret key, and gpg 2.3+ also for the own key when it cannot ask for its
+    passphrase. Only then does gpg-agent report an error of its own, though; without a usable key,
+    gpg reports none, or only its own NO_SECKEY error.
+    """
+    if result.status != "no secret key":
+        return False
+    codes = {
+        line.split()[3]
+        for line in _gpg_output(result).splitlines()
+        if line.startswith("[GNUPG:] ERROR pkdecrypt_failed ")
+    }
+    return codes <= {_GPG_NO_SECKEY}
 
 
 def _below_warning(record: logging.LogRecord) -> bool:
@@ -82,10 +123,31 @@ class PasswordStore:
         finally:
             gnupg_logger.removeFilter(_below_warning)
 
-        if not decrypted_data.ok:
+        # None of the keys the entry is encrypted to has its secret key in the keyring, so no
+        # passphrase can help.
+        if not decrypted_data.ok and _has_no_secret_key(decrypted_data):
+            raise RuntimeError(
+                f"Failed to decrypt password file for entry '{entry}': no secret key. None of "
+                "the keys it is encrypted to has its secret key in your GnuPG keyring; import "
+                "your secret key or check GNUPGHOME"
+            )
+
+        for attempt in range(1, _PASSPHRASE_ATTEMPTS + 1):
+            if decrypted_data.ok:
+                break
+            if attempt > 1:
+                if not _is_wrong_passphrase(decrypted_data):
+                    break
+                print("Wrong passphrase, please try again.", file=sys.stderr)
             passphrase = getpass.getpass("Enter gpg key password: ")
             with open(password_store_file, "rb") as fh:
                 decrypted_data = gpg.decrypt_file(fh, passphrase=passphrase)
+
+        if not decrypted_data.ok and _is_wrong_passphrase(decrypted_data):
+            raise RuntimeError(
+                f"Failed to decrypt password file for entry '{entry}': wrong passphrase "
+                f"({_PASSPHRASE_ATTEMPTS} attempts)"
+            )
 
         if not decrypted_data.ok:
             raise RuntimeError(

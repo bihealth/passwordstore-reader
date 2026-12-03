@@ -6,6 +6,43 @@ import pytest
 
 from passwordstore_reader import PasswordStore
 
+# gpg status output (gpg 2.2.40) for an entry encrypted to two recipients, of whom only the second
+# (1111111111111111) has the secret key in the keyring. gpg reports NO_SECKEY for every recipient
+# it has no secret key for, so python-gnupg's status is "no secret key" in all three cases.
+_ENC_TO = "[GNUPG:] ENC_TO AAAAAAAAAAAAAAAA 1 0\n[GNUPG:] ENC_TO 1111111111111111 1 0\n"
+_FAILED = "[GNUPG:] BEGIN_DECRYPTION\n[GNUPG:] DECRYPTION_FAILED\n[GNUPG:] END_DECRYPTION\n"
+NOT_CACHED_STDERR = (
+    _ENC_TO
+    + "[GNUPG:] ERROR pkdecrypt_failed 67108949\n[GNUPG:] NO_SECKEY AAAAAAAAAAAAAAAA\n"
+    + _FAILED
+)
+WRONG_PASSPHRASE_STDERR = (
+    _ENC_TO
+    + "[GNUPG:] ERROR pkdecrypt_failed 67108875\n[GNUPG:] NO_SECKEY AAAAAAAAAAAAAAAA\n"
+    + _FAILED
+)
+NO_SECRET_KEY_STDERR = (
+    _ENC_TO + "[GNUPG:] NO_SECKEY 1111111111111111\n[GNUPG:] NO_SECKEY AAAAAAAAAAAAAAAA\n" + _FAILED
+)
+
+# gpg 2.4.8 lists the own subkey (1111111111111111) as NO_SECKEY too when it cannot ask for its
+# passphrase (no pinentry, nothing cached), and emits no ENC_TO lines. The secret key is present.
+NOT_CACHED_STDERR_GPG24 = (
+    "[GNUPG:] KEY_CONSIDERED 1111111111111111111111111111111111111111 0\n"
+    "[GNUPG:] NO_SECKEY CCCCCCCCCCCCCCCC\n"
+    "[GNUPG:] NO_SECKEY 1111111111111111\n"
+    "[GNUPG:] NO_SECKEY DDDDDDDDDDDDDDDD\n"
+    "[GNUPG:] ERROR pkdecrypt_failed 67108949\n" + _FAILED
+)
+# Newer gpg with none of the secret keys: NO_SECKEY for all recipients plus gpg's own NO_SECKEY
+# error (source gpg 2, code 17), as reported by a user whose key was not imported.
+NO_SECRET_KEY_STDERR_GPG24 = (
+    "[GNUPG:] NO_SECKEY CCCCCCCCCCCCCCCC\n"
+    "[GNUPG:] NO_SECKEY 1111111111111111\n"
+    "[GNUPG:] NO_SECKEY DDDDDDDDDDDDDDDD\n"
+    "[GNUPG:] ERROR pkdecrypt_failed 33554449\n" + _FAILED
+)
+
 
 class TestPasswordStore:
     """Tests for the PasswordStore class."""
@@ -334,3 +371,122 @@ class TestPasswordStore:
         assert [r.getMessage() for r in caplog.records if r.name == "gnupg"] == [
             "potential problem: bad passphrase"
         ]
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [NO_SECRET_KEY_STDERR, NO_SECRET_KEY_STDERR_GPG24],
+        ids=["gpg-2.2", "gpg-2.4"],
+    )
+    def test_show_raises_without_prompting_when_secret_key_missing(self, stderr: str) -> None:
+        """Test that a missing secret key is reported as such, without a pointless prompt."""
+        no_seckey = MagicMock()
+        no_seckey.ok = False
+        no_seckey.status = "no secret key"
+        no_seckey.stderr = stderr
+
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.return_value = no_seckey
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(password_store_dir="/home/user/.password-store")
+            with pytest.raises(RuntimeError) as exc_info:
+                store.show("test")
+            mock_getpass.assert_not_called()
+            mock_gpg.decrypt_file.assert_called_once()
+        message = str(exc_info.value)
+        assert "entry 'test'" in message
+        assert "secret key" in message
+        assert "keyring" in message
+
+    def test_show_prompts_again_after_wrong_passphrase(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test that a wrong passphrase is reported and the prompt is shown again."""
+        not_cached = MagicMock()
+        not_cached.ok = False
+        not_cached.status = "no secret key"
+        not_cached.stderr = NOT_CACHED_STDERR
+        wrong = MagicMock()
+        wrong.ok = False
+        wrong.status = "no secret key"
+        wrong.stderr = WRONG_PASSPHRASE_STDERR
+        decrypted = MagicMock()
+        decrypted.ok = True
+        decrypted.data = b"my_secret_password"
+
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = [not_cached, wrong, decrypted]
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", side_effect=["typo", "right"]) as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(password_store_dir="/home/user/.password-store")
+            assert store.show("test") == "my_secret_password"
+            assert mock_getpass.call_count == 2
+            passphrases = [c.kwargs.get("passphrase") for c in mock_gpg.decrypt_file.call_args_list]
+            assert passphrases == [None, "typo", "right"]
+        assert "Wrong passphrase" in capsys.readouterr().err
+
+    def test_show_raises_after_three_wrong_passphrases(self) -> None:
+        """Test that prompting stops after three wrong passphrases with a clear error."""
+        not_cached = MagicMock()
+        not_cached.ok = False
+        not_cached.status = "no secret key"
+        not_cached.stderr = NOT_CACHED_STDERR
+        wrong = MagicMock()
+        wrong.ok = False
+        wrong.status = "no secret key"
+        wrong.stderr = WRONG_PASSPHRASE_STDERR
+
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = [not_cached, wrong, wrong, wrong]
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="typo") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(password_store_dir="/home/user/.password-store")
+            with pytest.raises(RuntimeError) as exc_info:
+                store.show("test")
+            assert mock_getpass.call_count == 3
+            assert mock_gpg.decrypt_file.call_count == 4
+        assert "entry 'test'" in str(exc_info.value)
+        assert "wrong passphrase" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [NOT_CACHED_STDERR, NOT_CACHED_STDERR_GPG24],
+        ids=["gpg-2.2", "gpg-2.4"],
+    )
+    def test_show_prompts_when_secret_key_present_but_not_cached(self, stderr: str) -> None:
+        """Test that NO_SECKEY lines do not stop the prompt while the own key needs a passphrase."""
+        not_cached = MagicMock()
+        not_cached.ok = False
+        not_cached.status = "no secret key"
+        not_cached.stderr = stderr
+        decrypted = MagicMock()
+        decrypted.ok = True
+        decrypted.data = b"my_secret_password"
+
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = [not_cached, decrypted]
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(password_store_dir="/home/user/.password-store")
+            assert store.show("test") == "my_secret_password"
+            mock_getpass.assert_called_once()
