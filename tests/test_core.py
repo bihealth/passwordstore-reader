@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, mock_open, patch
 
@@ -490,3 +491,165 @@ class TestPasswordStore:
             store = PasswordStore(password_store_dir="/home/user/.password-store")
             assert store.show("test") == "my_secret_password"
             mock_getpass.assert_called_once()
+
+
+def _passphrase_file(tmp_path: Path, mode: int = 0o600, content: str = "file_pass\n") -> Path:
+    path = tmp_path / "passphrase"
+    path.write_text(content)
+    path.chmod(mode)
+    return path
+
+
+class TestPassphraseFile:
+    """Tests for decrypting with a passphrase file instead of a prompt."""
+
+    @staticmethod
+    def _not_cached() -> MagicMock:
+        result = MagicMock()
+        result.ok = False
+        result.status = "no secret key"
+        result.stderr = NOT_CACHED_STDERR
+        return result
+
+    @staticmethod
+    def _decrypted() -> MagicMock:
+        result = MagicMock()
+        result.ok = True
+        result.data = b"my_secret_password"
+        return result
+
+    @staticmethod
+    def _wrong_passphrase() -> MagicMock:
+        result = MagicMock()
+        result.ok = False
+        result.status = "no secret key"
+        result.stderr = WRONG_PASSPHRASE_STDERR
+        return result
+
+    @pytest.mark.parametrize("mode", [0o600, 0o400])
+    def test_show_uses_passphrase_file_without_prompting(self, tmp_path: Path, mode: int) -> None:
+        """Test that the passphrase file is used, without its trailing newline and no prompt."""
+        passphrase_file = _passphrase_file(tmp_path, mode)
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = [self._not_cached(), self._decrypted()]
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(
+                "/home/user/.password-store", passphrase_file=str(passphrase_file)
+            )
+            assert store.show("test") == "my_secret_password"
+            mock_getpass.assert_not_called()
+            first, second = mock_gpg.decrypt_file.call_args_list
+            assert first.kwargs.get("passphrase") is None
+            assert second.kwargs["passphrase"] == "file_pass"
+
+    def test_passphrase_file_from_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test that PASSWORD_STORE_PASSPHRASE_FILE sets the passphrase file."""
+        passphrase_file = _passphrase_file(tmp_path)
+        monkeypatch.setenv("PASSWORD_STORE_PASSPHRASE_FILE", str(passphrase_file))
+        with patch("os.path.isdir", return_value=True):
+            store = PasswordStore("/home/user/.password-store")
+        assert store.passphrase_file == str(passphrase_file)
+
+    def test_passphrase_file_argument_overrides_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test that the passphrase_file argument takes precedence over the environment."""
+        monkeypatch.setenv("PASSWORD_STORE_PASSPHRASE_FILE", "/env/passphrase")
+        with patch("os.path.isdir", return_value=True):
+            store = PasswordStore("/home/user/.password-store", passphrase_file="/arg/passphrase")
+        assert store.passphrase_file == "/arg/passphrase"
+
+    def test_no_passphrase_file_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Test that without argument and environment variable no passphrase file is set."""
+        monkeypatch.delenv("PASSWORD_STORE_PASSPHRASE_FILE", raising=False)
+        with patch("os.path.isdir", return_value=True):
+            store = PasswordStore("/home/user/.password-store")
+        assert store.passphrase_file is None
+
+    @pytest.mark.parametrize("mode", [0o640, 0o604, 0o660, 0o644, 0o620])
+    def test_show_refuses_passphrase_file_accessible_by_others(
+        self, tmp_path: Path, mode: int
+    ) -> None:
+        """Test that a passphrase file with group or other permissions is refused unread."""
+        passphrase_file = _passphrase_file(tmp_path, mode)
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = [self._not_cached(), self._decrypted()]
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(
+                "/home/user/.password-store", passphrase_file=str(passphrase_file)
+            )
+            with pytest.raises(RuntimeError) as exc_info:
+                store.show("test")
+            mock_getpass.assert_not_called()
+            mock_gpg.decrypt_file.assert_called_once()
+        message = str(exc_info.value)
+        assert str(passphrase_file) in message
+        assert oct(mode)[2:] in message
+
+    def test_show_raises_on_wrong_passphrase_in_file(self, tmp_path: Path) -> None:
+        """Test that a wrong passphrase in the file raises at once, without retry or prompt."""
+        passphrase_file = _passphrase_file(tmp_path)
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = [
+            self._not_cached(),
+            self._wrong_passphrase(),
+            self._decrypted(),
+        ]
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(
+                "/home/user/.password-store", passphrase_file=str(passphrase_file)
+            )
+            with pytest.raises(RuntimeError) as exc_info:
+                store.show("test")
+            mock_getpass.assert_not_called()
+            assert mock_gpg.decrypt_file.call_count == 2
+        message = str(exc_info.value)
+        assert "wrong passphrase" in message
+        assert str(passphrase_file) in message
+
+    def test_show_never_prompts_when_passphrase_file_attempt_fails_otherwise(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that any other failure with the passphrase file raises, without a prompt."""
+        passphrase_file = _passphrase_file(tmp_path)
+        failed = MagicMock()
+        failed.ok = False
+        failed.status = "decryption failed"
+        failed.stderr = ""
+        mock_gpg = MagicMock()
+        mock_gpg.decrypt_file.side_effect = [self._not_cached(), failed, self._decrypted()]
+
+        with (
+            patch("passwordstore_reader.core.gnupg.GPG", return_value=mock_gpg),
+            patch("builtins.open", mock_open(read_data=b"encrypted_data")),
+            patch("getpass.getpass", return_value="dummy_pass") as mock_getpass,
+            patch("os.path.isdir", return_value=True),
+        ):
+            store = PasswordStore(
+                "/home/user/.password-store", passphrase_file=str(passphrase_file)
+            )
+            with pytest.raises(RuntimeError) as exc_info:
+                store.show("test")
+            mock_getpass.assert_not_called()
+            assert mock_gpg.decrypt_file.call_count == 2
+        assert "decryption failed" in str(exc_info.value)

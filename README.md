@@ -33,13 +33,15 @@ pwstore = PasswordStore(password_store_dir="./password-store")
 password = pwstore.show("example/api_key")
 ```
 
+### Password prompt
+
 `show()` first uses gpg to decrypt the entry, so a passphrase cached by `gpg-agent` is used
 without prompting. If that fails you are prompted for your GPG key passphrase, which `gpg-agent`
 then caches for later calls, including from other processes. On systems with pinentry, gpg may show
 its own prompt instead.
 
 By default `gpg-agent` caches a passphrase for 10 minutes. To keep it longer, configure the agent
-as follows (34560000s = 400 days, which is the absolute max):
+as follows. Values are in seconds (34560000s = 400 days is the absolute max):
 
 ```bash
 cat >> ~/.gnupg/gpg-agent.conf <<EOF
@@ -48,6 +50,16 @@ max-cache-ttl 34560000
 EOF
 # re-load agent
 gpgconf --kill gpg-agent
+```
+
+### Passphrase file
+
+Where no passphrase can be typed in (e.g. batch jobs), read it from a file instead. The file must
+be accessible by its owner only (`chmod 600`), otherwise it is refused.
+
+```python
+pwstore = PasswordStore(passphrase_file="/path/to/passphrase")
+# or set PASSWORD_STORE_PASSPHRASE_FILE in the environment
 ```
 
 ### In pydantic models
