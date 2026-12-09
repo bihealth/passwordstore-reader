@@ -1,6 +1,6 @@
 [project]
 name = "passwordstore-reader"
-version = "0.2.1"
+version = "0.3.0"
 description = "Simple python library to access an existing pass password store in your scripts."
 readme = "README.md"
 authors = [
